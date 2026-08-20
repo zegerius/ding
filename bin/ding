@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+#
+# ding -- play a kitchen-timer sound when a long job finishes.
+#
+#   make build && ding
+#
+# Returns immediately by default so it never adds latency to a command chain.
+
+set -euo pipefail
+
+DEFAULT_SOUND=${DING_SOUND:-airfryer}
+
+# Follow symlinks back to the real script so sounds/ resolves whether ding is
+# run from the repo or through a symlink in ~/.local/bin.
+resolve_root() {
+  local src=${BASH_SOURCE[0]} dir
+  while [ -L "$src" ]; do
+    dir=$(cd -P "$(dirname "$src")" && pwd)
+    src=$(readlink "$src")
+    [[ $src != /* ]] && src="$dir/$src"
+  done
+  cd -P "$(dirname "$src")/.." && pwd
+}
+
+ROOT=$(resolve_root)
+SOUND_DIR="$ROOT/sounds"
+
+die() { printf 'ding: %s\n' "$1" >&2; exit 1; }
+
+sound_names() {
+  local f
+  for f in "$SOUND_DIR"/*.wav; do
+    [ -e "$f" ] || return 0
+    basename "$f" .wav
+  done
+}
+
+usage() {
+  cat <<EOF
+ding -- play a kitchen-timer sound when a long job finishes.
+
+Usage:
+  ding [sound] [options]
+
+Arguments:
+  sound              Name from --list, or a path to an audio file.
+                     Defaults to '$DEFAULT_SOUND'.
+
+Options:
+  -l, --list         List the bundled sounds and exit.
+  -w, --wait         Block until the sound finishes. Default is to return
+                     immediately so ding never delays your prompt.
+  -n, --repeat N     Play the sound N times (default 1).
+  -v, --volume V     Playback volume, 0.0 to 2.0 (default 1.0).
+  -m, --message MSG  Also post a macOS notification banner.
+  -h, --help         Show this help.
+
+Environment:
+  DING_SOUND         Overrides the default sound name.
+
+Examples:
+  make build && ding
+  ding double -n 2 -m "deploy finished"
+  ding glassbell --wait
+EOF
+}
+
+list_sounds() {
+  local name file dur mark
+  printf '%-12s %8s\n' "SOUND" "LENGTH"
+  while read -r name; do
+    file="$SOUND_DIR/$name.wav"
+    dur=$(afinfo "$file" 2>/dev/null \
+      | awk -F': ' '/estimated duration/ {printf "%.2fs", $2; exit}')
+    mark=""
+    [ "$name" = "$DEFAULT_SOUND" ] && mark="  (default)"
+    printf '%-12s %8s%s\n' "$name" "${dur:-?}" "$mark"
+  done < <(sound_names)
+}
+
+notify() {
+  osascript - "$1" <<'APPLESCRIPT' >/dev/null 2>&1 || true
+on run argv
+  display notification (item 1 of argv) with title "ding"
+end run
+APPLESCRIPT
+}
+
+SOUND=""
+WAIT=false
+REPEAT=1
+VOLUME=""
+MESSAGE=""
+
+while [ $# -gt 0 ]; do
+  case $1 in
+    -h|--help)    usage; exit 0 ;;
+    -l|--list)    list_sounds; exit 0 ;;
+    -w|--wait)    WAIT=true; shift ;;
+    -n|--repeat)  REPEAT=${2:-}; shift 2 ;;
+    -v|--volume)  VOLUME=${2:-}; shift 2 ;;
+    -m|--message) MESSAGE=${2:-}; shift 2 ;;
+    --)           shift; break ;;
+    -*)           die "unknown option '$1' (try --help)" ;;
+    *)
+      [ -n "$SOUND" ] && die "only one sound may be given (got '$SOUND' and '$1')"
+      SOUND=$1; shift ;;
+  esac
+done
+
+[ -n "$SOUND" ] || SOUND=$DEFAULT_SOUND
+
+case $REPEAT in
+  ''|*[!0-9]*) die "--repeat needs a positive whole number, got '$REPEAT'" ;;
+  0)           die "--repeat needs a positive whole number, got '0'" ;;
+esac
+
+if [ -n "$VOLUME" ] && ! [[ $VOLUME =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+  die "--volume needs a number between 0.0 and 2.0, got '$VOLUME'"
+fi
+
+# A bare name resolves inside sounds/; anything else is treated as a file path.
+if [ -f "$SOUND_DIR/$SOUND.wav" ]; then
+  FILE="$SOUND_DIR/$SOUND.wav"
+elif [ -f "$SOUND" ]; then
+  FILE=$SOUND
+else
+  die "no sound named '$SOUND'. Available: $(sound_names | paste -sd' ' -)"
+fi
+
+command -v afplay >/dev/null || die "afplay not found -- ding requires macOS."
+
+sequence() {
+  [ -n "$MESSAGE" ] && notify "$MESSAGE"
+  local i
+  for ((i = 0; i < REPEAT; i++)); do
+    if [ -n "$VOLUME" ]; then
+      afplay -v "$VOLUME" "$FILE"
+    else
+      afplay "$FILE"
+    fi
+  done
+}
+
+if [ "$WAIT" = true ]; then
+  sequence
+else
+  # Detach so the sound survives the shell moving on, and never hold the prompt.
+  ( trap '' HUP INT; sequence ) >/dev/null 2>&1 &
+  disown 2>/dev/null || true
+fi
