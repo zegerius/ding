@@ -3,10 +3,10 @@
 `ding` bundles seven sounds, all sourced from [OpenGameArt](https://opengameart.org).
 Each is credited below with its author and the licence the author released it under.
 
-Every file has been converted to 16-bit 44.1 kHz WAV, peak-normalised to -3 dBFS so
-no sound is jarringly louder than its neighbours, and prepended with 0.30s of silence
-(see `tools/build-sounds.py` for why). `airfryer.wav` is additionally an extract --
-see the note below. No other alterations have been made.
+Every file has been converted to 16-bit 44.1 kHz WAV, peak-normalised to -3 dBFS so no
+sound is jarringly louder than its neighbours, and trimmed of leading and trailing
+silence so repeats run back-to-back rather than through dead air. `airfryer.wav` is
+additionally an extract -- see the note below. No other alterations have been made.
 
 | Sound | Author | Licence | Source |
 |---|---|---|---|

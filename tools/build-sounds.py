@@ -22,15 +22,14 @@ OGA = "https://opengameart.org/sites/default/files"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEST = os.path.join(ROOT, "sounds")
 
-PEAK = 0.708     # -3 dBFS
-FADE = 0.008     # seconds, applied to extracted clips only
-LEAD_IN = 0.30   # seconds of silence prepended to every sound
+PEAK = 0.708      # -3 dBFS
+FADE = 0.005      # seconds of fade applied to both edges, to de-click the cut
+SILENCE = 0.005   # amplitude below this fraction of peak counts as silence
 
-# Why LEAD_IN: on Bluetooth output (AirPods and friends) an idle link takes
-# 1-2s to wake, and the first fraction of a second of audio is swallowed while
-# it ramps up -- which for a bell is precisely the attack. A little silence up
-# front means the transient survives. It costs nothing on wired output, where
-# the whole sound is late by well under the time it takes to notice.
+# Sounds are stored tight: leading and trailing silence trimmed off, so a
+# repeat (ding -n 5) is back-to-back strikes rather than dead air. The lead-in
+# silence that protects the attack on Bluetooth output is added at playback
+# time by bin/ding, which is also where the gap between repeats is applied.
 
 # name -> (url, trim) where trim is None or (start_s, end_s)
 SOURCES = {
@@ -67,7 +66,7 @@ def to_pcm16(src, dest):
 
 
 def process(src, dest, trim):
-    """Trim (optionally), peak-normalise, and write a 16-bit WAV."""
+    """Trim to content, peak-normalise, and write a tight 16-bit WAV."""
     with wave.open(src) as w:
         nch, sr, n = w.getnchannels(), w.getframerate(), w.getnframes()
         if trim:
@@ -81,19 +80,25 @@ def process(src, dest, trim):
     a.frombytes(frames[: len(frames) // 2 * 2])
 
     peak = max((abs(v) for v in a), default=0)
-    if peak:
-        gain = int(32767 * PEAK) / peak
-        a = array.array("h", [max(-32768, min(32767, int(v * gain))) for v in a])
+    if not peak:
+        raise ValueError(f"{src} is silent")
 
-    if trim:  # de-click the cut edges
-        fade = int(FADE * sr) * nch
-        for i in range(0, min(fade, len(a) // 2)):
-            scale = i / fade
-            a[i] = int(a[i] * scale)
-            a[-1 - i] = int(a[-1 - i] * scale)
+    # Trim to the first and last sample that rises above the silence floor,
+    # on frame boundaries so multi-channel audio stays aligned.
+    floor = peak * SILENCE
+    frames_ = range(len(a) // nch)
+    first = next((i for i in frames_ if any(abs(a[i * nch + c]) > floor for c in range(nch))), 0)
+    last = next((i for i in reversed(frames_) if any(abs(a[i * nch + c]) > floor for c in range(nch))), len(a) // nch - 1)
+    a = a[first * nch:(last + 1) * nch]
 
-    if LEAD_IN:
-        a = array.array("h", [0] * int(LEAD_IN * sr) * nch) + a
+    gain = int(32767 * PEAK) / peak
+    a = array.array("h", [max(-32768, min(32767, int(v * gain))) for v in a])
+
+    fade = int(FADE * sr) * nch
+    for i in range(min(fade, len(a) // 2)):
+        scale = i / fade
+        a[i] = int(a[i] * scale)
+        a[-1 - i] = int(a[-1 - i] * scale)
 
     with wave.open(dest, "wb") as out:
         out.setnchannels(nch)

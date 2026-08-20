@@ -27,23 +27,31 @@ macOS only -- it plays through `afplay` and notifies through `osascript`.
 ```
 $ ding --list
 SOUND          LENGTH
-airfryer        2.05s  (default)
-alert           1.33s
-bell            1.60s
-complete        0.99s
-ding            1.55s
-double          2.27s
-glassbell       3.63s
+airfryer        1.75s  (default)
+alert           0.90s
+bell            1.10s
+complete        0.66s
+ding            0.67s
+double          1.18s
+glassbell       2.42s
 ```
 
 `airfryer` is a genuine appliance finish beep, cut out of a two-minute recording of a
 full air-fryer cycle. `double` is the two-strike ding that sounds most like an oven.
 All seven come from OpenGameArt -- see [CREDITS.md](CREDITS.md) for authors and licences.
 
-To change the default without editing anything:
+### Changing the default
 
 ```sh
-export DING_SOUND=double
+ding --set-default double     # remembered across shells
+ding --unset-default          # back to airfryer
+```
+
+The choice is stored in `~/.config/ding/default`. For a single shell, `DING_SOUND`
+takes precedence over it:
+
+```sh
+export DING_SOUND=bell
 ```
 
 ## Usage
@@ -55,10 +63,28 @@ ding [sound] [options]
   -l, --list         List the bundled sounds and exit.
   -w, --wait         Block until the sound finishes.
   -n, --repeat N     Play the sound N times.
+  -g, --gap SECONDS  Silence between repeats (default 0.12).
   -v, --volume V     Playback volume, 0.0 to 2.0.
   -m, --message MSG  Also post a macOS notification banner.
+  -d, --set-default S  Remember S as the default sound.
+      --unset-default  Forget it.
   -h, --help         Show help.
 ```
+
+### Repeats
+
+`afplay` costs about 0.8s per invocation regardless of how short the file is, and it
+never warms up -- so looping it ten times wastes eight seconds on process startup
+alone. `ding` instead splices the repeats into a single WAV and plays that once, which
+makes `-n 10` cost about as long as ten strikes actually take:
+
+```sh
+ding ding -n 10          # ~9s, of which 0.8s is overhead
+ding bell -n 3 -g 0      # no gap at all, strikes run straight into each other
+```
+
+Repeats of a file you pass by path fall back to looping `afplay`, since splicing only
+works on the plain 16-bit WAVs in `sounds/`.
 
 Any audio file works, not just the bundled ones:
 
@@ -74,14 +100,15 @@ delay applies to a 0.05s file, and there is nothing the tool can do about it. Wi
 built-in output is immediate.
 
 Because an idle link also swallows the first fraction of a second while it ramps up,
-every bundled sound carries 0.30s of silence at the front so the attack survives. If
-you are on wired output and want that back, set `LEAD_IN = 0` in
-`tools/build-sounds.py` and re-run it.
+`ding` puts 0.30s of silence in front of the first strike so the attack survives. The
+sounds themselves are stored trimmed; the lead-in is added at playback time, which is
+why it does not repeat before every strike in `-n`. Adjust `LEAD_IN` at the top of
+`bin/ding` if you are on wired output and want those milliseconds back.
 
 ## Development
 
 ```sh
-./test.sh                    # 24 tests, runs silently at volume 0
+./test.sh                    # 35 tests, runs silently at volume 0
 python3 tools/build-sounds.py  # re-download and rebuild sounds/ from source
 ```
 

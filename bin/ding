@@ -8,7 +8,17 @@
 
 set -euo pipefail
 
-DEFAULT_SOUND=${DING_SOUND:-airfryer}
+BUILTIN_DEFAULT=airfryer
+CONFIG=${XDG_CONFIG_HOME:-$HOME/.config}/ding/default
+
+# Silence placed in front of the first strike. On Bluetooth output an idle link
+# takes a moment to wake and swallows whatever is playing while it ramps up --
+# which for a bell is precisely the attack. Costs nothing on wired output.
+LEAD_IN=0.30
+
+# Default silence between repeats. The sounds themselves are stored trimmed, so
+# this is the whole of the gap you hear.
+GAP=0.12
 
 # Follow symlinks back to the real script so sounds/ resolves whether ding is
 # run from the repo or through a symlink in ~/.local/bin.
@@ -35,6 +45,25 @@ sound_names() {
   done
 }
 
+# A bare name resolves inside sounds/; anything else is treated as a file path.
+resolve_sound() {
+  if [ -f "$SOUND_DIR/$1.wav" ]; then
+    printf '%s' "$SOUND_DIR/$1.wav"
+  elif [ -f "$1" ]; then
+    printf '%s' "$1"
+  else
+    return 1
+  fi
+}
+
+stored_default() {
+  [ -f "$CONFIG" ] || return 0
+  head -n1 "$CONFIG" | tr -d '[:space:]'
+}
+
+DEFAULT_SOUND=${DING_SOUND:-$(stored_default)}
+DEFAULT_SOUND=${DEFAULT_SOUND:-$BUILTIN_DEFAULT}
+
 usage() {
   cat <<EOF
 ding -- play a kitchen-timer sound when a long job finishes.
@@ -44,24 +73,27 @@ Usage:
 
 Arguments:
   sound              Name from --list, or a path to an audio file.
-                     Defaults to '$DEFAULT_SOUND'.
+                     Currently defaults to '$DEFAULT_SOUND'.
 
 Options:
   -l, --list         List the bundled sounds and exit.
   -w, --wait         Block until the sound finishes. Default is to return
                      immediately so ding never delays your prompt.
   -n, --repeat N     Play the sound N times (default 1).
+  -g, --gap SECONDS  Silence between repeats (default $GAP).
   -v, --volume V     Playback volume, 0.0 to 2.0 (default 1.0).
   -m, --message MSG  Also post a macOS notification banner.
+  -d, --set-default S  Remember S as the default sound, and exit.
+      --unset-default  Forget it and go back to '$BUILTIN_DEFAULT'.
   -h, --help         Show this help.
 
 Environment:
-  DING_SOUND         Overrides the default sound name.
+  DING_SOUND         Overrides the stored default for one shell.
 
 Examples:
   make build && ding
-  ding double -n 2 -m "deploy finished"
-  ding glassbell --wait
+  ding double -n 3 -m "deploy finished"
+  ding --set-default double
 EOF
 }
 
@@ -78,6 +110,15 @@ list_sounds() {
   done < <(sound_names)
 }
 
+set_default() {
+  local name=$1
+  resolve_sound "$name" >/dev/null \
+    || die "no sound named '$name'. Available: $(sound_names | paste -sd' ' -)"
+  mkdir -p "$(dirname "$CONFIG")"
+  printf '%s\n' "$name" > "$CONFIG"
+  printf "ding: default is now '%s'\n" "$name"
+}
+
 notify() {
   osascript - "$1" <<'APPLESCRIPT' >/dev/null 2>&1 || true
 on run argv
@@ -85,6 +126,66 @@ on run argv
 end run
 APPLESCRIPT
 }
+
+# --- repeat assembly -------------------------------------------------------
+#
+# afplay costs about 0.8s per invocation no matter how short the file, and it
+# never warms up -- so looping it for `-n 10` wastes eight seconds on process
+# startup alone. Instead, splice the repeats into one WAV and play that once.
+
+u32_at()  { od -An -tu4 -j "$1" -N4 "$2" | tr -d ' '; }
+u16_at()  { od -An -tu2 -j "$1" -N2 "$2" | tr -d ' '; }
+str_at()  { dd if="$3" bs=1 skip="$1" count="$2" 2>/dev/null; }
+
+# True for a canonical 44-byte-header 16-bit PCM WAV, which is what
+# tools/build-sounds.py emits. Anything else gets the slow path.
+is_simple_wav() {
+  [ "$(str_at 0 4 "$1")" = "RIFF" ] || return 1
+  [ "$(str_at 8 4 "$1")" = "WAVE" ] || return 1
+  [ "$(str_at 12 4 "$1")" = "fmt " ] || return 1
+  [ "$(str_at 36 4 "$1")" = "data" ] || return 1
+  [ "$(u16_at 34 "$1")" = "16" ] || return 1
+}
+
+le32() {
+  printf '%b' "$(printf '\\x%02x\\x%02x\\x%02x\\x%02x' \
+    "$(( $1 & 255 ))" "$(( ($1 >> 8) & 255 ))" \
+    "$(( ($1 >> 16) & 255 ))" "$(( ($1 >> 24) & 255 ))")"
+}
+
+# seconds -> whole frames -> bytes, so silence always lands on a frame boundary
+secs_to_bytes() {
+  awk -v s="$1" -v sr="$2" -v blk="$3" 'BEGIN { printf "%d", int(s * sr) * blk }'
+}
+
+# splice_repeats SRC DEST -- SRC repeated $REPEAT times, $GAP apart, behind $LEAD_IN
+splice_repeats() {
+  local src=$1 dest=$2
+  local nch sr blk body lead gap total i
+
+  nch=$(u16_at 22 "$src")
+  sr=$(u32_at 24 "$src")
+  blk=$((nch * 2))
+  body=$(u32_at 40 "$src")
+  lead=$(secs_to_bytes "$LEAD_IN" "$sr" "$blk")
+  gap=$(secs_to_bytes "$GAP" "$sr" "$blk")
+  total=$((lead + REPEAT * body + (REPEAT - 1) * gap))
+
+  head -c 44 "$src" > "$dest"
+  le32 $((36 + total)) | dd of="$dest" bs=1 seek=4  count=4 conv=notrunc 2>/dev/null
+  le32 "$total"        | dd of="$dest" bs=1 seek=40 count=4 conv=notrunc 2>/dev/null
+
+  {
+    [ "$lead" -gt 0 ] && dd if=/dev/zero bs="$lead" count=1 2>/dev/null
+    tail -c +45 "$src" | head -c "$body"
+    for ((i = 1; i < REPEAT; i++)); do
+      [ "$gap" -gt 0 ] && dd if=/dev/zero bs="$gap" count=1 2>/dev/null
+      tail -c +45 "$src" | head -c "$body"
+    done
+  } >> "$dest"
+}
+
+# --- arguments -------------------------------------------------------------
 
 SOUND=""
 WAIT=false
@@ -94,14 +195,21 @@ MESSAGE=""
 
 while [ $# -gt 0 ]; do
   case $1 in
-    -h|--help)    usage; exit 0 ;;
-    -l|--list)    list_sounds; exit 0 ;;
-    -w|--wait)    WAIT=true; shift ;;
-    -n|--repeat)  REPEAT=${2:-}; shift 2 ;;
-    -v|--volume)  VOLUME=${2:-}; shift 2 ;;
-    -m|--message) MESSAGE=${2:-}; shift 2 ;;
-    --)           shift; break ;;
-    -*)           die "unknown option '$1' (try --help)" ;;
+    -h|--help)       usage; exit 0 ;;
+    -l|--list)       list_sounds; exit 0 ;;
+    -d|--set-default)
+      [ $# -ge 2 ] || die "--set-default needs a sound name"
+      set_default "$2"; exit 0 ;;
+    --unset-default)
+      rm -f "$CONFIG"
+      printf "ding: default is back to '%s'\n" "$BUILTIN_DEFAULT"; exit 0 ;;
+    -w|--wait)       WAIT=true; shift ;;
+    -n|--repeat)     REPEAT=${2:-}; shift 2 ;;
+    -g|--gap)        GAP=${2:-}; shift 2 ;;
+    -v|--volume)     VOLUME=${2:-}; shift 2 ;;
+    -m|--message)    MESSAGE=${2:-}; shift 2 ;;
+    --)              shift; break ;;
+    -*)              die "unknown option '$1' (try --help)" ;;
     *)
       [ -n "$SOUND" ] && die "only one sound may be given (got '$SOUND' and '$1')"
       SOUND=$1; shift ;;
@@ -115,31 +223,44 @@ case $REPEAT in
   0)           die "--repeat needs a positive whole number, got '0'" ;;
 esac
 
+[[ $GAP =~ ^[0-9]+(\.[0-9]+)?$ ]] \
+  || die "--gap needs a number of seconds, got '$GAP'"
+
 if [ -n "$VOLUME" ] && ! [[ $VOLUME =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
   die "--volume needs a number between 0.0 and 2.0, got '$VOLUME'"
 fi
 
-# A bare name resolves inside sounds/; anything else is treated as a file path.
-if [ -f "$SOUND_DIR/$SOUND.wav" ]; then
-  FILE="$SOUND_DIR/$SOUND.wav"
-elif [ -f "$SOUND" ]; then
-  FILE=$SOUND
-else
-  die "no sound named '$SOUND'. Available: $(sound_names | paste -sd' ' -)"
-fi
+FILE=$(resolve_sound "$SOUND") \
+  || die "no sound named '$SOUND'. Available: $(sound_names | paste -sd' ' -)"
 
 command -v afplay >/dev/null || die "afplay not found -- ding requires macOS."
 
+# --- playback --------------------------------------------------------------
+
+TMPDIR_USED=""
+cleanup_tmp() {
+  [ -n "${TMPDIR_USED:-}" ] && rm -rf "$TMPDIR_USED"
+  TMPDIR_USED=""
+}
+
 sequence() {
   [ -n "$MESSAGE" ] && notify "$MESSAGE"
-  local i
-  for ((i = 0; i < REPEAT; i++)); do
-    if [ -n "$VOLUME" ]; then
-      afplay -v "$VOLUME" "$FILE"
-    else
-      afplay "$FILE"
-    fi
-  done
+
+  local play=$FILE
+  if is_simple_wav "$FILE"; then
+    TMPDIR_USED=$(mktemp -d "${TMPDIR:-/tmp}/ding.XXXXXX")
+    trap cleanup_tmp EXIT INT TERM
+    play="$TMPDIR_USED/play.wav"
+    splice_repeats "$FILE" "$play"
+    if [ -n "$VOLUME" ]; then afplay -v "$VOLUME" "$play"; else afplay "$play"; fi
+    cleanup_tmp
+  else
+    # Foreign file: no splicing, so fall back to one afplay per repeat.
+    local i
+    for ((i = 0; i < REPEAT; i++)); do
+      if [ -n "$VOLUME" ]; then afplay -v "$VOLUME" "$play"; else afplay "$play"; fi
+    done
+  fi
 }
 
 if [ "$WAIT" = true ]; then
